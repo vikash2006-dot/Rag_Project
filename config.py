@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from dotenv import load_dotenv
+from dotenv import load_dotenv, set_key
 
 # Load environment variables from .env if present
 BASE_DIR = Path(__file__).resolve().parent
@@ -62,3 +62,18 @@ def get_gemini_api_key() -> str | None:
     if not api_key or api_key == "your_gemini_api_key_here":
         return None
     return api_key
+
+
+def save_gemini_api_key(api_key: str) -> Path:
+    """Persist GEMINI_API_KEY to the local .env file and current process env."""
+    cleaned = api_key.strip()
+    if not cleaned or cleaned == "your_gemini_api_key_here":
+        raise ValueError("Please provide a valid non-empty Gemini API key.")
+
+    env_path = BASE_DIR / ".env"
+    if not env_path.exists():
+        env_path.touch()
+
+    set_key(str(env_path), "GEMINI_API_KEY", cleaned, quote_mode="never")
+    os.environ["GEMINI_API_KEY"] = cleaned
+    return env_path

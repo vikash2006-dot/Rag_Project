@@ -197,6 +197,7 @@ pip install -r requirements.txt
    ```env
    GEMINI_API_KEY=your_actual_gemini_api_key
    ```
+   *(Alternatively, you can paste your Gemini API key directly inside the Streamlit UI using **Configure Gemini API Key** in the sidebar or on the **Settings** page—either for the current browser session or saved to `.env`.)*
 
 Never commit `.env` to version control (it is already listed in `.gitignore`).
 

@@ -20,6 +20,7 @@ from config import (
     UPLOADS_DIR,
     VECTORSTORE_DIR,
     get_gemini_api_key,
+    save_gemini_api_key,
 )
 from src.chunking import chunk_pdf_document
 from src.embeddings import EmbeddingError, EmbeddingModel
@@ -63,6 +64,8 @@ def init_session_state() -> None:
         ),
         "embedding_model": DEFAULT_EMBEDDING_MODEL,
         "gemini_model": DEFAULT_GEMINI_MODEL,
+        "gemini_api_key": "",
+        "api_key_notice": "",
         "chat_history": [],
         "eval_cases": [],
         "last_eval_summary": None,
@@ -86,6 +89,62 @@ def get_vector_store() -> VectorStore:
 def get_embedding_model(model_name: str) -> EmbeddingModel:
     """Return a cached local SentenceTransformer embedding model."""
     return EmbeddingModel(model_name=model_name)
+
+
+def get_effective_gemini_api_key() -> tuple[str | None, str]:
+    """Return (api_key, source_label) prioritizing the UI session key over .env."""
+    session_key = str(st.session_state.get("gemini_api_key", "")).strip()
+    if session_key and session_key != "your_gemini_api_key_here":
+        return session_key, "UI Session"
+    env_key = get_gemini_api_key()
+    if env_key:
+        return env_key, ".env"
+    return None, "Missing"
+
+
+def _render_api_key_controls(key_prefix: str) -> None:
+    """Render masked Gemini API key input and apply/clear controls."""
+    notice = st.session_state.pop("api_key_notice", "")
+    if notice:
+        st.success(notice)
+
+    with st.form(f"{key_prefix}_api_key_form", clear_on_submit=True):
+        entered_key = st.text_input(
+            "Enter Gemini API Key",
+            type="password",
+            placeholder="AIza...",
+            help="Stored masked in your browser session; optionally save to local .env.",
+        )
+        save_to_env = st.checkbox(
+            "Save to local .env file",
+            value=False,
+            help="Persists the key in the git-ignored .env file across restarts.",
+        )
+        col_apply, col_clear = st.columns(2)
+        apply_clicked = col_apply.form_submit_button("Apply Key", type="primary", use_container_width=True)
+        clear_clicked = col_clear.form_submit_button("Clear UI Key", use_container_width=True)
+
+        if apply_clicked:
+            cleaned = entered_key.strip()
+            if not cleaned or cleaned == "your_gemini_api_key_here":
+                st.error("Please enter a valid Gemini API key.")
+            else:
+                st.session_state["gemini_api_key"] = cleaned
+                if save_to_env:
+                    try:
+                        save_gemini_api_key(cleaned)
+                        st.session_state["api_key_notice"] = "API key applied and saved to .env."
+                    except ValueError as exc:
+                        st.error(str(exc))
+                        return
+                else:
+                    st.session_state["api_key_notice"] = "API key applied for this session."
+                st.rerun()
+
+        if clear_clicked:
+            st.session_state["gemini_api_key"] = ""
+            st.session_state["api_key_notice"] = "Cleared UI session API key."
+            st.rerun()
 
 
 def delete_uploaded_files_for_doc(document_id: str) -> int:
@@ -140,10 +199,14 @@ def render_sidebar(vector_store: VectorStore) -> str:
         )
 
     st.sidebar.divider()
-    if get_gemini_api_key():
-        st.sidebar.success("Gemini API Key: Configured")
+    effective_key, key_source = get_effective_gemini_api_key()
+    if effective_key:
+        st.sidebar.success(f"Gemini API Key: Configured ({key_source})")
     else:
-        st.sidebar.warning("Gemini API Key: Missing (.env)")
+        st.sidebar.warning("Gemini API Key: Not Configured")
+
+    with st.sidebar.expander("Configure Gemini API Key", expanded=not bool(effective_key)):
+        _render_api_key_controls("sidebar")
 
     last_eval: EvaluationSummary | None = st.session_state.get("last_eval_summary")
     if last_eval is not None:
@@ -366,7 +429,7 @@ def render_chat_page(vector_store: VectorStore) -> None:
         )
         return
 
-    top_col1, top_col2 = st.columns([3, 1])
+    top_col1, top_col2, top_col3 = st.columns([3, 1.1, 1.1])
     with top_col1:
         doc_options = {"All Uploaded Documents": None}
         for d in docs:
@@ -376,15 +439,23 @@ def render_chat_page(vector_store: VectorStore) -> None:
     with top_col2:
         st.write("")
         st.write("")
+        with st.popover("🔑 API Key", use_container_width=True):
+            _render_api_key_controls("chat_popover")
+    with top_col3:
+        st.write("")
+        st.write("")
         if st.button("Clear Chat History", use_container_width=True):
             st.session_state["chat_history"] = []
             st.rerun()
 
-    if not get_gemini_api_key():
+    effective_key, _ = get_effective_gemini_api_key()
+    if not effective_key:
         st.warning(
-            "`GEMINI_API_KEY` is not set in `.env`. Retrieval preview still works, "
-            "but Gemini answer generation requires a valid API key."
+            "Gemini API key is not configured. Enter your key below, via **🔑 API Key**, "
+            "or in the sidebar to enable answer generation."
         )
+        with st.container(border=True):
+            _render_api_key_controls("chat_inline")
 
     for msg in st.session_state["chat_history"]:
         with st.chat_message(msg["role"]):
@@ -445,7 +516,11 @@ def render_chat_page(vector_store: VectorStore) -> None:
                     )
                     sources_list: list[dict] = []
                 else:
-                    llm = GeminiLLM(model_name=st.session_state["gemini_model"])
+                    effective_key, _ = get_effective_gemini_api_key()
+                    llm = GeminiLLM(
+                        model_name=st.session_state["gemini_model"],
+                        api_key=effective_key,
+                    )
                     llm_response = llm.generate_answer(
                         question=prompt,
                         retrieved_chunks=retrieval_result.chunks,
@@ -754,8 +829,18 @@ def render_evaluation_page(vector_store: VectorStore) -> None:
 def render_settings_page() -> None:
     """Render pipeline configuration settings."""
     st.header("Settings")
-    st.write("Adjust chunking, retrieval, local embedding, and Gemini LLM parameters.")
+    st.write("Adjust API credentials, chunking, retrieval, local embedding, and Gemini LLM parameters.")
 
+    effective_key, key_source = get_effective_gemini_api_key()
+    with st.container(border=True):
+        st.subheader("Gemini API Key")
+        if effective_key:
+            st.success(f"Active key source: **{key_source}**")
+        else:
+            st.warning("No Gemini API key configured yet. Paste your key below.")
+        _render_api_key_controls("settings")
+
+    st.divider()
     with st.form("settings_form"):
         col1, col2 = st.columns(2)
 
